@@ -78,7 +78,7 @@ sudo pkg install rust pkgconf libX11 libXcursor libXrandr libXi libxkbcommon mes
 ### 2. Clone and build
 
 ```sh
-git clone https://github.com/<your-username>/mbp-power-gui.git
+git clone https://github.com/mbnunes/mbp-power-gui.git
 cd mbp-power-gui
 cargo build --release
 ```
@@ -190,7 +190,7 @@ sudo zypper install gcc pkg-config libX11-devel libXcursor-devel libXrandr-devel
 ### 3. Clone and build
 
 ```sh
-git clone https://github.com/<your-username>/mbp-power-gui.git
+git clone https://github.com/mbnunes/mbp-power-gui.git
 cd mbp-power-gui
 cargo build --release
 ```
