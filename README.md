@@ -1,5 +1,7 @@
 # mbp-power-gui
 
+> Software created at the request of the author of the original script: **Ross Lozynskyy** (Telegram).
+
 A real-time power monitor and hardware inventory for **FreeBSD** (and derivatives such as
 **GhostBSD**) and **Linux**, written in **Rust** with **[egui](https://github.com/emilk/egui)**.
 
