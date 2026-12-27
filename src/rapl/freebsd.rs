@@ -11,23 +11,28 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 
-pub const DEVICE: &str = "/dev/cpuctl0";
+use super::{Counter, Kind};
+
+const DEVICE: &str = "/dev/cpuctl0";
+
+pub const HINT: &str = "Load the driver with `sudo kldload cpuctl` (or add cpuctl_load=\"YES\" to /boot/loader.conf) \
+                        and grant read access to /dev/cpuctl* (see README). Retrying automatically.";
 
 /// The only registers this program reads.
 #[derive(Clone, Copy, Debug)]
-pub enum Reg {
+enum Reg {
     /// MSR_RAPL_POWER_UNIT
     PowerUnit = 0x606,
     /// MSR_PKG_ENERGY_STATUS
     PkgEnergy = 0x611,
+    /// MSR_PKG_POWER_INFO (bits 14:0 = thermal spec power / TDP)
+    PkgPowerInfo = 0x614,
+    /// MSR_DRAM_ENERGY_STATUS (server CPUs / Xeon E5 and later)
+    DramEnergy = 0x619,
     /// MSR_PP0_ENERGY_STATUS (CPU cores)
     Pp0Energy = 0x639,
     /// MSR_PP1_ENERGY_STATUS (integrated GPU, client CPUs only)
     Pp1Energy = 0x641,
-    /// MSR_DRAM_ENERGY_STATUS (server CPUs / Xeon E5 and later)
-    DramEnergy = 0x619,
-    /// MSR_PKG_POWER_INFO (bits 14:0 = thermal spec power / TDP)
-    PkgPowerInfo = 0x614,
 }
 
 /// Mirrors `cpuctl_msr_args_t` from <sys/cpuctl.h> (16 bytes on amd64).
@@ -41,17 +46,17 @@ struct CpuctlMsrArgs {
 const CPUCTL_RDMSR: libc::c_ulong = 0xc010_6301;
 const _: () = assert!(std::mem::size_of::<CpuctlMsrArgs>() == 16);
 
-pub struct Msr {
+struct Msr {
     file: File,
 }
 
 impl Msr {
-    pub fn open() -> io::Result<Self> {
+    fn open() -> io::Result<Self> {
         // File::open == O_RDONLY | O_CLOEXEC
         Ok(Self { file: File::open(DEVICE)? })
     }
 
-    pub fn read(&self, reg: Reg) -> io::Result<u64> {
+    fn read(&self, reg: Reg) -> io::Result<u64> {
         let mut args = CpuctlMsrArgs { msr: reg as libc::c_int, data: 0 };
         // SAFETY: valid fd, args is a correctly sized/aligned struct for this ioctl.
         let r = unsafe { libc::ioctl(self.file.as_raw_fd(), CPUCTL_RDMSR, &mut args) };
@@ -62,70 +67,40 @@ impl Msr {
     }
 }
 
-/// One reading of the three energy counters (low 32 bits, as the script used).
-#[derive(Clone, Copy)]
-pub struct EnergyRaw {
-    pub pkg: Option<u32>,
-    pub pp0: Option<u32>,
-    pub pp1: Option<u32>,
-    pub dram: Option<u32>,
-}
-
-/// Which RAPL domains this CPU actually exposes (probed once at startup).
-#[derive(Clone, Copy, Default)]
-pub struct Domains {
-    pub pkg: bool,
-    pub pp0: bool,
-    pub pp1: bool,
-    pub dram: bool,
-}
-
-pub struct Rapl {
+pub struct Backend {
     msr: Msr,
-    /// Joules per counter tick.
-    pub joules_per_tick: f64,
-    pub esu: u32,
-    pub domains: Domains,
-    /// Package thermal design power, if MSR_PKG_POWER_INFO is readable.
-    pub tdp_w: Option<f64>,
+    /// Register for each counter, index-aligned with the returned `Vec<Counter>`.
+    regs: Vec<Reg>,
 }
 
-impl Rapl {
-    pub fn open() -> io::Result<Self> {
+impl Backend {
+    pub fn open() -> io::Result<(Self, Vec<Counter>, Option<f64>, String)> {
         let msr = Msr::open()?;
         let unit = msr.read(Reg::PowerUnit)?;
         // Energy Status Unit: bits 12:8, energy unit = 1 / 2^ESU joules.
         let esu = ((unit >> 8) & 0x1f) as u32;
-        let has = |r| msr.read(r).is_ok();
-        let domains = Domains {
-            pkg: has(Reg::PkgEnergy),
-            pp0: has(Reg::Pp0Energy),
-            pp1: has(Reg::Pp1Energy),
-            dram: has(Reg::DramEnergy),
-        };
+        let jpt = 1.0 / f64::from(1u32 << esu);
         // Power unit: bits 3:0, 1 / 2^PU watts.
         let pu = f64::from(1u32 << (unit & 0xf));
         let tdp_w = msr.read(Reg::PkgPowerInfo).ok().map(|v| (v & 0x7fff) as f64 / pu).filter(|&w| w > 0.0);
-        Ok(Self { msr, joules_per_tick: 1.0 / f64::from(1u32 << esu), esu, domains, tdp_w })
+
+        let mut regs = Vec::new();
+        let mut counters = Vec::new();
+        for (reg, kind) in
+            [(Reg::PkgEnergy, Kind::Pkg), (Reg::Pp0Energy, Kind::Pp0), (Reg::Pp1Energy, Kind::Pp1), (Reg::DramEnergy, Kind::Dram)]
+        {
+            // Unsupported MSRs fault (#GP) and the kernel returns an error: skip them.
+            if msr.read(reg).is_ok() {
+                regs.push(reg);
+                // The energy counters are 32 bits wide.
+                counters.push(Counter { kind, wrap: 1 << 32, joules_per_tick: jpt });
+            }
+        }
+        let label = format!("{DEVICE} · {:.1} µJ/tick", jpt * 1e6);
+        Ok((Self { msr, regs }, counters, tdp_w, label))
     }
 
-    pub fn sample(&self) -> EnergyRaw {
-        let d = self.domains;
-        let rd = |on: bool, r| if on { self.msr.read(r).ok().map(|v| v as u32) } else { None };
-        EnergyRaw {
-            pkg: rd(d.pkg, Reg::PkgEnergy),
-            pp0: rd(d.pp0, Reg::Pp0Energy),
-            pp1: rd(d.pp1, Reg::Pp1Energy),
-            dram: rd(d.dram, Reg::DramEnergy),
-        }
-    }
-
-    /// Watts between two counter readings; handles 32-bit wraparound.
-    pub fn watts(&self, a: Option<u32>, b: Option<u32>, secs: f64) -> Option<f64> {
-        let (a, b) = (a?, b?);
-        if secs <= 0.0 {
-            return None;
-        }
-        Some(f64::from(b.wrapping_sub(a)) * self.joules_per_tick / secs)
+    pub fn read(&self, i: usize) -> Option<u64> {
+        self.msr.read(self.regs[i]).ok().map(|v| v & 0xffff_ffff)
     }
 }

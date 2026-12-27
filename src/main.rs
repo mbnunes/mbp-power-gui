@@ -1,6 +1,6 @@
 mod hw;
-mod msr;
-mod sys;
+mod os;
+mod rapl;
 mod ui_kit;
 
 use std::collections::{HashMap, VecDeque};
@@ -97,12 +97,12 @@ const SERIES: [Series; 7] = [
         available: |s| s.domains.dram && s.history.iter().any(|x| x.dram.is_some_and(|w| w > 0.0)),
     },
     Series {
-        title: "Discrete GPU (NVIDIA)",
-        short: "dGPU",
-        sub: "nvidia-smi power.draw",
+        title: "Graphics card",
+        short: "GPU",
+        sub: "nvidia-smi / amdgpu hwmon",
         color: Color32::from_rgb(0x76, 0xB9, 0x00),
         get: |s| s.dgpu,
-        available: |s| s.nv.iter().any(|g| g.power_w.is_some()),
+        available: |s| s.history.iter().any(|x| x.dgpu.is_some()),
     },
 ];
 
@@ -116,8 +116,8 @@ struct AppRow {
 struct Shared {
     latest: Option<Sample>,
     history: VecDeque<Sample>,
-    battery: sys::Battery,
-    domains: msr::Domains,
+    battery: os::Battery,
+    domains: rapl::Domains,
     apps: Vec<AppRow>,
     /// Sum of CPU% over all processes (denominator for "share of active load").
     active_total: f64,
@@ -125,25 +125,28 @@ struct Shared {
     app_hist: HashMap<String, VecDeque<f32>>,
     rapl_err: Option<String>,
     proc_err: Option<String>,
-    esu: Option<u32>,
+    /// Where the RAPL data comes from (shown next to the interval slider).
+    rapl_label: Option<String>,
     tdp_w: Option<f64>,
-    mem: Option<hw::MemLive>,
-    nv: Vec<hw::NvLive>,
+    mem: Option<os::MemLive>,
+    /// Live GPU telemetry, index-aligned with the inventory's GPU list.
+    gpu_live: Vec<Option<os::GpuLive>>,
     cpu_mhz: Option<u64>,
 }
 
-fn sampler(shared: Arc<Mutex<Shared>>, interval_ms: Arc<AtomicU64>, ctx: egui::Context) {
+fn sampler(shared: Arc<Mutex<Shared>>, interval_ms: Arc<AtomicU64>, ctx: egui::Context, gpus: Vec<os::PciGpu>) {
     let start = Instant::now();
-    let mut rapl: Option<msr::Rapl> = None;
+    let mut rapl: Option<rapl::Rapl> = None;
+    let mut procs_sampler = os::ProcSampler::new();
     let has_nvidia = hw::nvidia_available();
     loop {
         let interval = Duration::from_millis(interval_ms.load(Ordering::Relaxed));
 
         if rapl.is_none() {
-            match msr::Rapl::open() {
+            match rapl::Rapl::open() {
                 Ok(r) => {
                     let mut s = shared.lock().unwrap();
-                    s.esu = Some(r.esu);
+                    s.rapl_label = Some(r.label.clone());
                     s.domains = r.domains;
                     s.tdp_w = r.tdp_w;
                     s.rapl_err = None;
@@ -160,26 +163,35 @@ fn sampler(shared: Arc<Mutex<Shared>>, interval_ms: Arc<AtomicU64>, ctx: egui::C
         let mut smp = Sample { t: start.elapsed().as_secs_f64(), ..Default::default() };
         if let (Some(r), Some((t1, a)), Some((t2, b))) = (&rapl, e1, e2) {
             // Use the real elapsed time, not the nominal interval.
-            let dt = (t2 - t1).as_secs_f64();
-            smp.pkg = r.watts(a.pkg, b.pkg, dt);
-            smp.cpu = r.watts(a.pp0, b.pp0, dt);
-            smp.gpu = r.watts(a.pp1, b.pp1, dt);
-            smp.dram = r.watts(a.dram, b.dram, dt);
+            let p = r.power(&a, &b, (t2 - t1).as_secs_f64());
+            (smp.pkg, smp.cpu, smp.gpu, smp.dram) = (p.pkg, p.pp0, p.pp1, p.dram);
         }
 
-        let bat = sys::battery();
+        let bat = os::battery();
         smp.bat = bat.draw_w;
 
-        let procs = sys::cpu_by_command();
-        let nv = if has_nvidia { hw::nvidia_live() } else { Vec::new() };
-        let gpu_pw: Vec<f64> = nv.iter().filter_map(|g| g.power_w).collect();
+        let procs = procs_sampler.sample();
+        let nv: HashMap<(u32, u32, u32), os::GpuLive> = if has_nvidia { hw::nvidia_live().into_iter().collect() } else { HashMap::new() };
+        let gpu_live: Vec<Option<os::GpuLive>> = gpus
+            .iter()
+            .map(|g| {
+                let extra = os::gpu_live_extra(g);
+                match g.bdf.and_then(|b| nv.get(&b)) {
+                    Some(n) => Some(n.clone().merge(extra)),
+                    None => extra,
+                }
+            })
+            .collect();
+        // NVIDIA GPUs that PCI enumeration missed still count towards total GPU power.
+        let unmatched = nv.iter().filter(|(b, _)| !gpus.iter().any(|g| g.bdf == Some(**b))).map(|(_, l)| l);
+        let gpu_pw: Vec<f64> = gpu_live.iter().flatten().chain(unmatched).filter_map(|g| g.power_w).collect();
         smp.dgpu = (!gpu_pw.is_empty()).then(|| gpu_pw.iter().sum());
-        let mem = hw::mem_live();
-        let cpu_mhz = sys::sysctl_num("dev.cpu.0.freq");
+        let mem = os::mem_live();
+        let cpu_mhz = os::cpu_cur_mhz();
 
         let mut s = shared.lock().unwrap();
         s.battery = bat;
-        s.nv = nv;
+        s.gpu_live = gpu_live;
         s.mem = mem;
         s.cpu_mhz = cpu_mhz;
         match procs {
@@ -236,9 +248,9 @@ enum Tab {
 struct Inventory {
     os: hw::OsInfo,
     cpu: hw::CpuInfo,
-    board: hw::Rows,
-    bios: hw::Rows,
-    mem: hw::Rows,
+    board: os::Rows,
+    bios: os::Rows,
+    mem: os::Rows,
     gpus: Vec<hw::GpuStatic>,
 }
 
@@ -259,22 +271,28 @@ impl PowerApp {
         ui_kit::apply_theme(&cc.egui_ctx);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let interval_ms = Arc::new(AtomicU64::new(1000));
-        {
-            let (s, i, c) = (shared.clone(), interval_ms.clone(), cc.egui_ctx.clone());
-            thread::Builder::new().name("sampler".into()).spawn(move || sampler(s, i, c)).expect("spawn sampler");
-        }
-        let (board, bios) = hw::board_rows();
+        let (board, bios) = os::board_rows();
         let inv = Inventory {
             os: hw::os_info(),
             cpu: hw::cpu_info(),
             board,
             bios,
-            mem: hw::mem_static(),
+            mem: os::mem_static(),
             gpus: hw::gpus(),
         };
-        Self { shared, interval_ms, inv, tab: Tab::Power, show: [true, true, true, true, false, true, true],
+        {
+            let (s, i, c) = (shared.clone(), interval_ms.clone(), cc.egui_ctx.clone());
+            let gpus: Vec<os::PciGpu> = inv.gpus.iter().map(|g| g.dev.clone()).collect();
+            thread::Builder::new().name("sampler".into()).spawn(move || sampler(s, i, c, gpus)).expect("spawn sampler");
+        }
+        Self {
+            shared,
+            interval_ms,
+            inv,
+            tab: Tab::Power,
+            show: [true, true, true, true, false, true, true],
             top_n: 10,
-            ncpu: sys::sysctl_num("kern.smp.cpus").unwrap_or(1) as u32,
+            ncpu: os::cpu_topology().1,
         }
     }
 }
@@ -322,7 +340,8 @@ fn chart(ui: &mut egui::Ui, hist: &VecDeque<Sample>, visible: &[usize]) {
         let w = ymax * f64::from(i) / 4.0;
         let y = to_screen(t_start, w).y;
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], grid);
-        p.text(Pos2::new(plot.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{w:.0}W"), font.clone(), vis.weak_text_color());
+        let label = if ymax < 4.0 { format!("{w:.1}W") } else { format!("{w:.0}W") };
+        p.text(Pos2::new(plot.left() - 6.0, y), Align2::RIGHT_CENTER, label, font.clone(), vis.weak_text_color());
     }
     for s in (0..=HISTORY_SECS as i32).step_by(30) {
         let x = to_screen(t_end - f64::from(s), 0.0).x;
@@ -400,12 +419,8 @@ impl PowerApp {
 
         if let Some(err) = &s.rapl_err {
             egui::Frame::new().fill(Color32::from_rgb(0x5a, 0x1d, 0x1d)).inner_margin(8.0).corner_radius(6.0).show(ui, |ui| {
-                ui.colored_label(Color32::WHITE, format!("Unable to read RAPL MSRs from {}: {err}", msr::DEVICE));
-                ui.colored_label(
-                    Color32::LIGHT_GRAY,
-                    "Load the driver with `sudo kldload cpuctl` (or add cpuctl_load=\"YES\" to /boot/loader.conf) \
-                     and grant read access (see README). Retrying automatically.",
-                );
+                ui.colored_label(Color32::WHITE, format!("Unable to read the CPU energy counters (RAPL): {err}"));
+                ui.colored_label(Color32::LIGHT_GRAY, rapl::HINT);
             });
             ui.add_space(6.0);
         }
@@ -416,10 +431,8 @@ impl PowerApp {
             if ui.add(egui::Slider::new(&mut secs, 0.25..=5.0).step_by(0.25).suffix(" s")).changed() {
                 self.interval_ms.store((secs * 1000.0) as u64, Ordering::Relaxed);
             }
-            if let Some(esu) = s.esu {
-                ui.label(
-                    RichText::new(format!("{} · {:.1} µJ/tick", msr::DEVICE, 1e6 / f64::from(1u32 << esu))).small().weak(),
-                );
+            if let Some(label) = &s.rapl_label {
+                ui.label(RichText::new(label).small().weak());
             }
         });
         ui.add_space(4.0);
@@ -533,7 +546,7 @@ impl PowerApp {
                     _ => "—".into(),
                 },
             ));
-            rows.push(("TDP (MSR 0x614)", s.tdp_w.map_or("— (needs cpuctl)".into(), |w| format!("{w:.0} W"))));
+            rows.push(("TDP / power limit", s.tdp_w.map_or("— (needs RAPL access)".into(), |w| format!("{w:.0} W"))));
             kv_grid(ui, "cpu", &rows);
             ui.add_space(6.0);
             ui.label(RichText::new("Instructions").weak());
@@ -570,38 +583,42 @@ impl PowerApp {
         section(ui, "Memory", |ui| {
             let mut rows = inv.mem.clone();
             if let Some(m) = &s.mem {
-                let used = m.wired + m.active + m.laundry;
-                rows.push(("In use (wired+active+laundry)", format!("{:.1} GiB", gib(used))));
-                rows.push(("Cached (inactive)", format!("{:.1} GiB", gib(m.inactive))));
+                let used: u64 = m.segments.iter().filter(|g| g.used).map(|g| g.bytes).sum();
+                let used_names: Vec<&str> = m.segments.iter().filter(|g| g.used).map(|g| g.name).collect();
+                rows.push(("In use", format!("{:.1} GiB ({})", gib(used), used_names.join(" + ").to_lowercase())));
+                for g in m.segments.iter().filter(|g| !g.used) {
+                    rows.push(("Cache", format!("{:.1} GiB ({})", gib(g.bytes), g.name.to_lowercase())));
+                }
                 rows.push(("Free", format!("{:.1} GiB", gib(m.free))));
                 kv_grid(ui, "mem", &rows);
                 ui.add_space(6.0);
                 // Stacked usage bar.
+                const PALETTE: [Color32; 4] = [
+                    Color32::from_rgb(0xE0, 0x4F, 0x6A),
+                    Color32::from_rgb(0x3D, 0x8B, 0xFD),
+                    Color32::from_rgb(0xF2, 0x8C, 0x28),
+                    Color32::from_rgb(0x9A, 0x9A, 0xA6),
+                ];
+                let color = |i: usize, used: bool| if used { PALETTE[i % 3] } else { PALETTE[3] };
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), egui::Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-                let parts = [
-                    (m.wired, Color32::from_rgb(0xE0, 0x4F, 0x6A), "Wired"),
-                    (m.active, Color32::from_rgb(0x3D, 0x8B, 0xFD), "Active"),
-                    (m.laundry, Color32::from_rgb(0xF2, 0x8C, 0x28), "Laundry"),
-                    (m.inactive, Color32::from_rgb(0x9A, 0x9A, 0xA6), "Inactive"),
-                ];
                 let mut x = rect.left();
-                for (bytes, color, _) in parts {
-                    let w = (bytes as f32 / m.total.max(1) as f32) * rect.width();
-                    p.rect_filled(Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, rect.height())), 0.0, color);
+                for (i, g) in m.segments.iter().enumerate() {
+                    let w = (g.bytes as f32 / m.total.max(1) as f32) * rect.width();
+                    p.rect_filled(Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, rect.height())), 0.0, color(i, g.used));
                     x += w;
                 }
                 ui.horizontal(|ui| {
-                    for (bytes, color, name) in parts {
-                        ui.label(RichText::new(format!("■ {name} {:.1} GiB", gib(bytes))).small().color(color));
+                    for (i, g) in m.segments.iter().enumerate() {
+                        ui.label(RichText::new(format!("■ {} {:.1} GiB", g.name, gib(g.bytes))).small().color(color(i, g.used)));
                     }
                 });
             } else {
                 kv_grid(ui, "mem", &rows);
             }
             ui.label(
-                RichText::new("Per-module details (type, speed, slots) are not exposed by FreeBSD without reading SMBIOS from /dev/mem as root.")
+                RichText::new("Per-module details (type, speed, slots) need root access to the raw SMBIOS tables, which this program does not read.")
                     .small()
                     .weak(),
             );
@@ -615,7 +632,7 @@ impl PowerApp {
         for (i, g) in inv.gpus.iter().enumerate() {
             section(ui, &format!("Graphics #{i}"), |ui| {
                 let mut rows = g.rows.clone();
-                if let Some(n) = s.nv.get(i) {
+                if let Some(Some(n)) = s.gpu_live.get(i) {
                     rows.push(("Memory", match (n.mem_used_mib, n.mem_total_mib) {
                         (Some(u), Some(t)) => format!("{u:.0} / {t:.0} MiB used"),
                         (_, t) => opt(t, "MiB", 0),
